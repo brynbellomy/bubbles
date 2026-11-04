@@ -555,16 +555,10 @@ func (m Model) VimSearchPrompt() (string, bool) {
 	return lead + string(m.vim.search.input), true
 }
 
-// SetOnYank registers a callback invoked with the text yanked by a
-// visual-mode `y` operation (character-wise or line-wise). The callback
-// receives the yanked text and whether the yank was linewise (visual-line
-// mode). Pass nil to clear an existing callback.
-//
-// The callback fires after the yank register is populated and before the
-// cursor is repositioned to the selection start. It does not fire for
-// delete/change operations (`d`, `x`, `c`) — those keep classic cut/change
-// semantics, populating only the internal yank register. No-op if vim is
-// not enabled; the callback is still stored and fires once vim is enabled.
+// SetOnYank registers a callback that receives every write to the vim unnamed
+// register: each yank, delete and change, as vim's clipboard=unnamed does.
+// Linewise text arrives newline-terminated, with linewise set. Pass nil to
+// clear the callback.
 func (m *Model) SetOnYank(fn func(text string, linewise bool)) {
 	m.vim.onYank = fn
 }

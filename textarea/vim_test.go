@@ -1350,10 +1350,8 @@ func TestVim_EscLeavesVisualModes(t *testing.T) {
 	}
 }
 
-// TestVim_VisualYankFiresOnYank pins the onYank callback contract: a
-// visual-mode `y` invokes the registered callback with the selected text
-// and linewise flag, then drops to Normal mode. Delete/change operations
-// do not fire the callback — they keep classic cut/change semantics.
+// TestVim_VisualYankFiresOnYank pins that a visual-mode `y` invokes onYank
+// with the selected text and linewise flag, then drops to Normal mode.
 func TestVim_VisualYankFiresOnYank(t *testing.T) {
 	t.Run("visual-char y invokes callback", func(t *testing.T) {
 		m := vimSetup(t)
@@ -1446,42 +1444,150 @@ func TestVim_VisualYankFiresOnYank(t *testing.T) {
 		}
 	})
 
-	t.Run("visual d does not fire onYank", func(t *testing.T) {
-		m := vimSetup(t)
-		m.SetValue("hello")
-		m.SetCursorColumn(0)
+}
+
+// vimType feeds each rune of keys to m as a key press.
+func vimType(m Model, keys string) Model {
+	for _, r := range keys {
+		m, _ = m.Update(keyPress(r))
+	}
+	return m
+}
+
+// vimAt returns a vim-mode textarea holding value with the cursor at (row, col).
+func vimAt(t *testing.T, value string, row, col int) Model {
+	t.Helper()
+	m := vimSetup(t)
+	m.SetValue(value)
+	m.row = row
+	m.SetCursorColumn(col)
+	return m
+}
+
+// TestVim_DeletesAndChangesFireOnYank pins that every write to the unnamed
+// register reaches onYank once, with the text and linewise flag vim's
+// clipboard register would hold.
+func TestVim_DeletesAndChangesFireOnYank(t *testing.T) {
+	cases := []struct {
+		name         string
+		value        string
+		row, col     int
+		keys         string
+		wantText     string
+		wantLinewise bool
+		wantValue    string
+		wantMode     VimMode
+	}{
+		{"visual d", "hello", 0, 1, "vld", "el", false, "hlo", ModeNormal},
+		{"visual x", "hello", 0, 1, "vlx", "el", false, "hlo", ModeNormal},
+		{"visual c", "hello", 0, 1, "vlc", "el", false, "hlo", ModeInsert},
+		{"visual d across rows", "abc\ndef", 0, 1, "vjd", "bc\nde", false, "af", ModeNormal},
+		{"visual-line d", "a\nb\nc\nd", 1, 0, "Vjd", "b\nc\n", true, "a\nd", ModeNormal},
+		{"visual-line x", "a\nb\nc\nd", 1, 0, "Vjx", "b\nc\n", true, "a\nd", ModeNormal},
+		{"visual-line c", "a\nb\nc\nd", 1, 0, "Vjc", "b\nc\n", true, "a\n\nd", ModeInsert},
+		{"visual-line d on last rows", "a\nb\nc", 1, 0, "Vjd", "b\nc\n", true, "a", ModeNormal},
+		{"visual y", "hello", 0, 1, "vly", "el", false, "hello", ModeNormal},
+		{"x", "hello", 0, 1, "2x", "el", false, "hlo", ModeNormal},
+		{"X", "hello", 0, 3, "2X", "el", false, "hlo", ModeNormal},
+		{"s", "hello", 0, 1, "s", "e", false, "hllo", ModeInsert},
+		{"dd", "a\nb\nc", 1, 0, "dd", "b\n", true, "a\nc", ModeNormal},
+		{"count dd", "a\nb\nc", 0, 0, "2dd", "a\nb\n", true, "c", ModeNormal},
+		{"cc", "a\nb\nc", 0, 0, "2cc", "a\nb\n", true, "\nc", ModeInsert},
+		{"dj", "a\nb\nc", 0, 0, "dj", "a\nb\n", true, "c", ModeNormal},
+		{"D", "hello", 0, 2, "D", "llo", false, "he", ModeNormal},
+		{"C", "hello", 0, 2, "C", "llo", false, "he", ModeInsert},
+		{"dw", "foo bar", 0, 0, "dw", "foo ", false, "bar", ModeNormal},
+		{"diw", "foo bar", 0, 5, "diw", "bar", false, "foo ", ModeNormal},
+		{"yy", "a\nb", 0, 0, "yy", "a\n", true, "a\nb", ModeNormal},
+		{"Y", "a\nb", 1, 0, "Y", "b\n", true, "a\nb", ModeNormal},
+		{"yw", "foo bar", 0, 0, "yw", "foo ", false, "foo bar", ModeNormal},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := vimAt(t, tc.value, tc.row, tc.col)
+			var texts []string
+			var linewise []bool
+			m.SetOnYank(func(text string, lw bool) {
+				texts = append(texts, text)
+				linewise = append(linewise, lw)
+			})
+			m = vimType(m, tc.keys)
+			if len(texts) != 1 {
+				t.Fatalf("onYank calls: got %d (%q) want 1", len(texts), texts)
+			}
+			if texts[0] != tc.wantText || linewise[0] != tc.wantLinewise {
+				t.Fatalf("onYank: got (%q, %v) want (%q, %v)", texts[0], linewise[0], tc.wantText, tc.wantLinewise)
+			}
+			if m.Value() != tc.wantValue {
+				t.Fatalf("value: got %q want %q", m.Value(), tc.wantValue)
+			}
+			if m.VimMode() != tc.wantMode {
+				t.Fatalf("mode: got %v want %v", m.VimMode(), tc.wantMode)
+			}
+		})
+	}
+
+	t.Run("deleting nothing leaves the register alone", func(t *testing.T) {
+		m := vimAt(t, "", 0, 0)
+		m.vim.yankBuf = "keep"
 		var calls int
-		m.SetOnYank(func(text string, linewise bool) { calls++ })
-		m, _ = m.Update(keyPress('v'))
-		m, _ = m.Update(keyPress('d'))
-		if calls != 0 {
-			t.Fatalf("onYank calls on visual d: got %d want 0", calls)
-		}
-		// d still populates the internal register (cut semantics).
-		if m.vim.yankBuf != "h" {
-			t.Fatalf("yankBuf after d: got %q want %q", m.vim.yankBuf, "h")
-		}
-		if m.Value() != "ello" {
-			t.Fatalf("value after d: got %q want %q", m.Value(), "ello")
+		m.SetOnYank(func(string, bool) { calls++ })
+		m = vimType(m, "xD")
+		if calls != 0 || m.vim.yankBuf != "keep" {
+			t.Fatalf("calls=%d yankBuf=%q, want 0 and %q", calls, m.vim.yankBuf, "keep")
 		}
 	})
+}
 
-	t.Run("visual c does not fire onYank", func(t *testing.T) {
-		m := vimSetup(t)
-		m.SetValue("hello")
-		m.SetCursorColumn(0)
-		var calls int
-		m.SetOnYank(func(text string, linewise bool) { calls++ })
-		m, _ = m.Update(keyPress('v'))
-		m, _ = m.Update(keyPress('c'))
-		if calls != 0 {
-			t.Fatalf("onYank calls on visual c: got %d want 0", calls)
+// TestVim_PasteKeepsLineBreaks pins that p and P put a multi-line register
+// back as rows: linewise below or above the cursor row, charwise split at
+// the cursor, counts repeating the register.
+func TestVim_PasteKeepsLineBreaks(t *testing.T) {
+	cases := []struct {
+		name             string
+		value            string
+		row, col         int
+		keys             string
+		wantValue        string
+		wantRow, wantCol int
+	}{
+		{"Vjd then p", "a\nb\nc\nd", 1, 0, "Vjdp", "a\nd\nb\nc", 2, 0},
+		{"Vjd then P", "a\nb\nc\nd", 1, 0, "VjdP", "a\nb\nc\nd", 1, 0},
+		{"Vjd then 2p", "a\nb\nc\nd", 1, 0, "Vjd2p", "a\nd\nb\nc\nb\nc", 2, 0},
+		{"Vjd then 2P", "a\nb\nc\nd", 1, 0, "Vjd2P", "a\nb\nc\nb\nc\nd", 1, 0},
+		{"Vjd on last rows then p", "a\nb\nc", 1, 0, "Vjdp", "a\nb\nc", 1, 0},
+		{"Vjy then P at top", "a\nb\nc", 1, 0, "VjyggP", "b\nc\na\nb\nc", 0, 0},
+		{"p lands on first non-blank", "x\n  y\n  z", 1, 0, "Vjdp", "x\n  y\n  z", 1, 2},
+		{"dd then p", "a\nb\nc", 0, 0, "ddp", "b\na\nc", 1, 0},
+		{"yy then 3p", "a\nb", 0, 0, "yy3p", "a\na\na\na\nb", 1, 0},
+		{"dd an empty row then p", "a\n\nb", 1, 0, "ddp", "a\nb\n", 2, 0},
+		{"charwise v across rows d then P", "hello\nworld", 0, 2, "vjdP", "hello\nworld", 0, 2},
+		{"charwise v across rows d then p", "hello\nworld", 0, 2, "vjdp", "helllo\nword", 0, 3},
+		{"charwise single row d then p", "abc", 0, 0, "xp", "bac", 0, 1},
+		{"charwise count p", "ab", 0, 0, "x2p", "baa", 0, 2},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := vimAt(t, tc.value, tc.row, tc.col)
+			m = vimType(m, tc.keys)
+			if m.Value() != tc.wantValue {
+				t.Fatalf("value: got %q want %q", m.Value(), tc.wantValue)
+			}
+			if m.Line() != tc.wantRow || m.Column() != tc.wantCol {
+				t.Fatalf("cursor: got (%d,%d) want (%d,%d)", m.Line(), m.Column(), tc.wantRow, tc.wantCol)
+			}
+		})
+	}
+
+	t.Run("charwise multi-row register splits the row", func(t *testing.T) {
+		m := vimAt(t, "ab", 0, 0)
+		m.vim.yankBuf, m.vim.yankLinewise = "x\ny", false
+		m = vimType(m, "2p")
+		if want := "ax\nyx\nyb"; m.Value() != want {
+			t.Fatalf("value: got %q want %q", m.Value(), want)
 		}
-		if m.vim.yankBuf != "h" {
-			t.Fatalf("yankBuf after c: got %q want %q", m.vim.yankBuf, "h")
-		}
-		if m.VimMode() != ModeInsert {
-			t.Fatalf("mode after c: got %v want ModeInsert", m.VimMode())
+		if m.Line() != 0 || m.Column() != 1 {
+			t.Fatalf("cursor: got (%d,%d) want (0,1)", m.Line(), m.Column())
 		}
 	})
 }

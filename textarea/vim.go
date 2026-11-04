@@ -10,6 +10,7 @@ package textarea
 
 import (
 	"regexp"
+	"slices"
 	"strings"
 	"unicode"
 	"unicode/utf8"
@@ -58,9 +59,7 @@ type vimState struct {
 	savedCursorShape tea.CursorShape
 	search           vimSearch
 	replace          vimReplaceSession
-	// onYank, when set, is invoked with the text yanked by a visual-mode
-	// `y` operation. Consumers use it to mirror the selection into the OS
-	// clipboard. nil means no callback (the default).
+	// onYank, when set, receives every write to the unnamed register.
 	onYank func(text string, linewise bool)
 }
 
@@ -192,32 +191,36 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			m.vimShiftLines(r1, r2, msg.String() == "<", amount)
 			m.vim.mode = ModeNormal
 			return
-		case "d", "x":
+		case "d", "x", "c":
 			m.snapshotUndo()
-			r1, c1, r2, c2 := m.vimVisualRange()
-			m.vimYankRange(r1, c1, r2, c2)
-			m.vim.yankLinewise = m.vim.mode == ModeVisualLine
-			m.vimDeleteRange(r1, c1, r2, c2)
+			if m.vim.mode == ModeVisualLine {
+				r1, r2 := m.vimVisualRows()
+				m.vimSetRegister(m.vimRowsText(r1, r2), true)
+				if msg.String() == "c" {
+					m.vimChangeRows(r1, r2)
+				} else {
+					m.vimDeleteRows(r1, r2)
+				}
+			} else {
+				r1, c1, r2, c2 := m.vimVisualRange()
+				m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
+				m.vimDeleteRange(r1, c1, r2, c2)
+			}
 			m.vim.mode = ModeNormal
+			if msg.String() == "c" {
+				m.vim.mode = ModeInsert
+			}
 			return
 		case "y":
 			r1, c1, r2, c2 := m.vimVisualRange()
-			m.vimYankRange(r1, c1, r2, c2)
-			m.vim.yankLinewise = m.vim.mode == ModeVisualLine
-			if m.vim.onYank != nil {
-				m.vim.onYank(m.vim.yankBuf, m.vim.yankLinewise)
+			if m.vim.mode == ModeVisualLine {
+				m.vimSetRegister(m.vimRowsText(m.vimVisualRows()), true)
+			} else {
+				m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
 			}
 			m.row = r1
 			m.SetCursorColumn(c1)
 			m.vim.mode = ModeNormal
-			return
-		case "c":
-			m.snapshotUndo()
-			r1, c1, r2, c2 := m.vimVisualRange()
-			m.vimYankRange(r1, c1, r2, c2)
-			m.vim.yankLinewise = m.vim.mode == ModeVisualLine
-			m.vimDeleteRange(r1, c1, r2, c2)
-			m.vim.mode = ModeInsert
 			return
 		case "~":
 			m.snapshotUndo()
@@ -318,7 +321,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			m.vimShiftLines(r1, vimExclusiveEndRow(r1, r2, c2), op == '<', 1)
 			return
 		}
-		m.vimYankRange(r1, c1, r2, c2)
+		m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
 		if op != 'y' {
 			m.vimDeleteRange(r1, c1, r2, c2)
 		}
@@ -365,36 +368,15 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			}
 			m.snapshotUndo()
 			startRow := m.row
-			endRow := m.row + count - 1
-			if endRow >= len(m.value) {
-				endRow = len(m.value) - 1
-			}
-			// Yank the affected lines.
-			var parts []string
-			for r := startRow; r <= endRow; r++ {
-				parts = append(parts, string(m.value[r]))
-			}
-			m.vim.yankBuf = strings.Join(parts, "\n")
-			m.vim.yankLinewise = true
-			if op == 'c' {
-				// cc: clear the current line and enter Insert regardless of count.
-				m.vimClearCurrentLine()
+			endRow := min(m.row+count-1, len(m.value)-1)
+			m.vimSetRegister(m.vimRowsText(startRow, endRow), true)
+			switch op {
+			case 'c':
+				m.vimChangeRows(startRow, endRow)
 				m.vim.mode = ModeInsert
-			} else if op == 'd' {
-				// Delete startRow..endRow inclusive.
-				if startRow == 0 && endRow == len(m.value)-1 {
-					m.value = [][]rune{nil}
-					m.row = 0
-					m.SetCursorColumn(0)
-				} else {
-					m.value = append(m.value[:startRow], m.value[endRow+1:]...)
-					if m.row >= len(m.value) {
-						m.row = len(m.value) - 1
-					}
-					m.SetCursorColumn(0)
-				}
+			case 'd':
+				m.vimDeleteRows(startRow, endRow)
 			}
-			// yy with count yanks without mutation.
 			return
 		}
 		// Text object qualifier ('i' or 'a') — wait for object key.
@@ -426,27 +408,15 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			if r1 > r2 {
 				r1, r2 = r2, r1
 			}
-			var parts []string
-			for r := r1; r <= r2; r++ {
-				parts = append(parts, string(m.value[r]))
-			}
-			m.vim.yankBuf = strings.Join(parts, "\n")
-			m.vim.yankLinewise = true
-			if op != 'y' {
-				if r1 == 0 && r2 == len(m.value)-1 {
-					m.value = [][]rune{nil}
-					m.row = 0
-					m.SetCursorColumn(0)
-				} else {
-					m.value = append(m.value[:r1], m.value[r2+1:]...)
-					if m.row >= len(m.value) {
-						m.row = len(m.value) - 1
-					}
-					m.SetCursorColumn(0)
-				}
+			m.vimSetRegister(m.vimRowsText(r1, r2), true)
+			switch op {
+			case 'c':
+				m.vimChangeRows(r1, r2)
+			case 'd':
+				m.vimDeleteRows(r1, r2)
 			}
 		} else {
-			m.vimYankRange(r1, c1, r2, c2)
+			m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
 			if op != 'y' {
 				m.vimDeleteRange(r1, c1, r2, c2)
 			}
@@ -608,6 +578,9 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 		m.vim.mode = ModeInsert
 	case "s":
 		m.snapshotUndo() // capture pre-insert state (before deletion)
+		if m.col < len(m.value[m.row]) {
+			m.vimSetRegister(string(m.value[m.row][m.col]), false)
+		}
 		m.vimDeleteCharUnderCursor()
 		m.vim.mode = ModeInsert
 	case "x":
@@ -620,10 +593,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			xBuf.WriteRune(m.value[m.row][m.col])
 			m.vimDeleteCharUnderCursor()
 		}
-		if xBuf.Len() > 0 {
-			m.vim.yankBuf = xBuf.String()
-			m.vim.yankLinewise = false
-		}
+		m.vimSetRegister(xBuf.String(), false)
 	case "X":
 		m.snapshotUndo()
 		var xBuf strings.Builder
@@ -635,16 +605,10 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			xBuf.WriteRune(m.value[m.row][m.col])
 			m.vimDeleteCharUnderCursor()
 		}
-		if xBuf.Len() > 0 {
-			// X collects chars in reverse order of deletion; reverse to restore
-			// original left-to-right order.
-			runes := []rune(xBuf.String())
-			for i, j := 0, len(runes)-1; i < j; i, j = i+1, j-1 {
-				runes[i], runes[j] = runes[j], runes[i]
-			}
-			m.vim.yankBuf = string(runes)
-			m.vim.yankLinewise = false
-		}
+		// X collects chars in reverse order of deletion.
+		runes := []rune(xBuf.String())
+		slices.Reverse(runes)
+		m.vimSetRegister(string(runes), false)
 	case "d":
 		m.vim.pendingOp = 'd'
 		// Carry any pre-operator count forward so the motion can use it
@@ -668,12 +632,9 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 		m.vim.mode = ModeInsert
 	case "Y":
 		m.vimYankCurrentLine()
-	case "p":
+	case "p", "P":
 		m.snapshotUndo()
-		m.vimPaste(true) // after
-	case "P":
-		m.snapshotUndo()
-		m.vimPaste(false) // before
+		m.vimPaste(s == "p", count)
 	case "r":
 		m.vim.pendingOp = 'r'
 	case "R":
@@ -984,71 +945,102 @@ func (m *Model) vimFindRepeat(reverse bool) {
 	m.vimFindChar(kind, m.vim.lastFind.ch)
 }
 
-// vimYankCurrentLine stores the current row's text in yankBuf linewise.
-func (m *Model) vimYankCurrentLine() {
-	m.vim.yankBuf = string(m.value[m.row])
-	m.vim.yankLinewise = true
-}
-
-// vimYankToEOL stores value[row][col:] charwise.
-func (m *Model) vimYankToEOL() {
-	m.vim.yankBuf = string(m.value[m.row][m.col:])
-	m.vim.yankLinewise = false
-}
-
-// vimPaste inserts yankBuf relative to the cursor. If linewise, the buffer
-// becomes a new line below (after=true) or above (after=false) the current row.
-// If charwise, chars are spliced in after (after=true) or at (after=false) the
-// cursor column. The cursor lands on the last pasted character in both cases.
-func (m *Model) vimPaste(after bool) {
-	if m.vim.yankBuf == "" {
+// vimSetRegister stores text in the unnamed register and passes it to onYank,
+// as vim does for every yank, delete and change. A linewise register holds its
+// lines joined by "\n"; onYank receives them newline-terminated, as vim's
+// clipboard register does. Empty charwise text leaves the register unchanged.
+func (m *Model) vimSetRegister(text string, linewise bool) {
+	if !linewise && text == "" {
 		return
 	}
-	if m.vim.yankLinewise {
-		newRow := m.row
+	m.vim.yankBuf, m.vim.yankLinewise = text, linewise
+	if m.vim.onYank == nil {
+		return
+	}
+	if linewise {
+		text += "\n"
+	}
+	m.vim.onYank(text, linewise)
+}
+
+// vimYankCurrentLine yanks the current row linewise.
+func (m *Model) vimYankCurrentLine() {
+	m.vimSetRegister(string(m.value[m.row]), true)
+}
+
+// vimYankToEOL yanks value[row][col:] charwise.
+func (m *Model) vimYankToEOL() {
+	m.vimSetRegister(string(m.value[m.row][m.col:]), false)
+}
+
+// vimPaste puts the register count times after (p) or before (P) the cursor.
+// Linewise text becomes whole rows below or above the current row, with the
+// cursor on the first non-blank of the first new row. Charwise text is spliced
+// in at the cursor, splitting the row at each newline; the cursor lands on the
+// last pasted char for one line and on the first for several, as in vim.
+func (m *Model) vimPaste(after bool, count int) {
+	text, linewise := m.vim.yankBuf, m.vim.yankLinewise
+	if !linewise && text == "" {
+		return
+	}
+	count = max(count, 1)
+	if linewise {
+		lines := strings.Split(text, "\n")
+		rows := make([][]rune, 0, len(lines)*count)
+		for range count {
+			for _, l := range lines {
+				rows = append(rows, []rune(l))
+			}
+		}
+		at := m.row
 		if after {
-			newRow = m.row + 1
+			at++
 		}
-		newLine := []rune(m.vim.yankBuf)
-		if newRow >= len(m.value) {
-			m.value = append(m.value, newLine)
-		} else {
-			m.value = append(m.value[:newRow+1], m.value[newRow:]...)
-			m.value[newRow] = newLine
-		}
-		m.row = newRow
-		// Vim parks cursor on first non-blank of pasted line.
+		m.value = slices.Insert(m.value, at, rows...)
+		m.row = at
 		m.vimMotionFirstNonBlank()
 		return
 	}
-	// Charwise: determine insertion column.
-	insertCol := m.col
-	if after && m.col < len(m.value[m.row]) {
-		insertCol = m.col + 1
-	}
-	runes := []rune(m.vim.yankBuf)
 	line := m.value[m.row]
-	newLine := make([]rune, 0, len(line)+len(runes))
-	newLine = append(newLine, line[:insertCol]...)
-	newLine = append(newLine, runes...)
-	newLine = append(newLine, line[insertCol:]...)
-	m.value[m.row] = newLine
-	// Cursor on last pasted char.
-	m.SetCursorColumn(insertCol + len(runes) - 1)
-}
-
-// vimDeleteCurrentLine removes m.row from value, parking the cursor on the
-// line that takes its place (or the previous line if it was the last).
-func (m *Model) vimDeleteCurrentLine() {
-	if len(m.value) == 1 {
-		m.value[0] = m.value[0][:0]
-		m.SetCursorColumn(0)
+	insertCol := m.col
+	if after && m.col < len(line) {
+		insertCol++
+	}
+	pieces := strings.Split(strings.Repeat(text, count), "\n")
+	if len(pieces) == 1 {
+		pasted := []rune(pieces[0])
+		m.value[m.row] = slices.Concat(line[:insertCol], pasted, line[insertCol:])
+		m.SetCursorColumn(insertCol + len(pasted) - 1)
 		return
 	}
-	m.value = append(m.value[:m.row], m.value[m.row+1:]...)
-	if m.row >= len(m.value) {
-		m.row = len(m.value) - 1
+	rows := make([][]rune, len(pieces))
+	for i, p := range pieces {
+		rows[i] = []rune(p)
 	}
+	last := len(rows) - 1
+	rows[0] = slices.Concat(line[:insertCol], rows[0])
+	rows[last] = slices.Concat(rows[last], line[insertCol:])
+	m.value = slices.Replace(m.value, m.row, m.row+1, rows...)
+	m.SetCursorColumn(insertCol)
+}
+
+// vimDeleteRows removes rows r1..r2 inclusive and parks the cursor on the
+// first non-blank of the row that takes their place, or of the row above
+// when they were the last.
+func (m *Model) vimDeleteRows(r1, r2 int) {
+	m.value = slices.Delete(m.value, r1, r2+1)
+	if len(m.value) == 0 {
+		m.value = [][]rune{nil}
+	}
+	m.row = min(r1, len(m.value)-1)
+	m.vimMotionFirstNonBlank()
+}
+
+// vimChangeRows replaces rows r1..r2 inclusive with one empty row and parks
+// the cursor on it.
+func (m *Model) vimChangeRows(r1, r2 int) {
+	m.value = slices.Replace(m.value, r1, r2+1, []rune(nil))
+	m.row = r1
 	m.SetCursorColumn(0)
 }
 
@@ -1058,12 +1050,6 @@ func (m *Model) vimDeleteToEOL() {
 	if m.col > 0 {
 		m.SetCursorColumn(m.col - 1)
 	}
-}
-
-// vimClearCurrentLine empties the current row without removing it.
-func (m *Model) vimClearCurrentLine() {
-	m.value[m.row] = m.value[m.row][:0]
-	m.SetCursorColumn(0)
 }
 
 // vimMotionWordEndForward implements `e`.
@@ -1193,9 +1179,8 @@ func (m *Model) vimMotionRange(s string, count int) (r1, c1, r2, c2 int, linewis
 	return
 }
 
-// vimYankRange copies the text from (r1,c1) to (r2,c2) (exclusive end) into
-// yankBuf as charwise.
-func (m *Model) vimYankRange(r1, c1, r2, c2 int) {
+// vimRangeText returns the text from (r1,c1) to (r2,c2), end exclusive.
+func (m *Model) vimRangeText(r1, c1, r2, c2 int) string {
 	var b strings.Builder
 	for r := r1; r <= r2; r++ {
 		line := m.value[r]
@@ -1218,8 +1203,16 @@ func (m *Model) vimYankRange(r1, c1, r2, c2 int) {
 			b.WriteByte('\n')
 		}
 	}
-	m.vim.yankBuf = b.String()
-	m.vim.yankLinewise = false
+	return b.String()
+}
+
+// vimRowsText returns rows r1..r2 inclusive joined by "\n".
+func (m *Model) vimRowsText(r1, r2 int) string {
+	parts := make([]string, 0, r2-r1+1)
+	for _, row := range m.value[r1 : r2+1] {
+		parts = append(parts, string(row))
+	}
+	return strings.Join(parts, "\n")
 }
 
 // vimDeleteRange deletes [r1,c1 .. r2,c2) from value, leaving cursor at
