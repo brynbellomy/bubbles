@@ -856,12 +856,17 @@ func (m *Model) CursorUp() {
 }
 
 // SetCursorColumn moves the cursor to the given position. If the position is
-// out of bounds the cursor will be moved to the start or end accordingly.
+// out of bounds the cursor will be moved to the start or end accordingly, and
+// if it lands inside an atomic range the cursor snaps to that range's start.
+// Every horizontal move goes through here, so the "never inside an atomic
+// range" invariant holds wherever the position came from: a motion, a host
+// call, or SetValue.
 func (m *Model) SetCursorColumn(col int) {
 	m.col = clamp(col, 0, len(m.value[m.row]))
 	// Any time that we move the cursor horizontally we need to reset the last
 	// offset so that the horizontal position when navigating is adjusted.
 	m.lastCharOffset = 0
+	m.enforceCursorOutsideAtoms()
 }
 
 // CursorStart moves the cursor to the start of the input field.
@@ -1336,8 +1341,17 @@ func (m *Model) SetHeight(h int) {
 	m.repositionView()
 }
 
-// Update is the Bubble Tea update loop.
+// Update is the Bubble Tea update loop. The "the cursor never rests inside an
+// atomic range" invariant is applied once to the value update returns, so it
+// holds whatever the message was and whatever mode the textarea is in.
 func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
+	out, cmd := m.update(msg)
+	out.enforceCursorOutsideAtoms()
+	return out, cmd
+}
+
+// update is the message handler behind Update.
+func (m Model) update(msg tea.Msg) (Model, tea.Cmd) {
 	if !m.focus {
 		m.virtualCursor.Blur()
 		return m, nil
@@ -1351,7 +1365,6 @@ func (m Model) Update(msg tea.Msg) (Model, tea.Cmd) {
 	if m.value[m.row] == nil {
 		m.value[m.row] = make([]rune, 0)
 	}
-
 	if m.MaxHeight > 0 && m.MaxHeight != m.cache.Capacity() {
 		m.cache = memoization.NewMemoCache[line, [][]rune](m.MaxHeight)
 	}

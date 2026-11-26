@@ -61,9 +61,11 @@ type vimState struct {
 	replace          vimReplaceSession
 	// onYank, when set, receives every write to the unnamed register.
 	onYank func(text string, linewise bool)
-	// atoms caches the atomic ranges reported by the host for the current
-	// value. refreshAtoms rebuilds it before each vim key press.
-	atoms []AtomicRange
+	// atoms caches the atomic ranges reported by the host, and atomVersion
+	// is the content version they were derived from. refreshAtoms rebuilds
+	// them only when that version changes.
+	atoms       []AtomicRange
+	atomVersion uint64
 }
 
 // vimEscBinding matches Esc and Ctrl-[ in both Insert and non-Insert modes.
@@ -166,19 +168,13 @@ const vimMaxCount = 9999
 func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 	defer m.applyVimCursorShape()
 	if m.atomicProvider != nil {
-		m.vim.atoms = m.atomicRanges()
-		startRow, startCol := m.row, m.col
+		m.refreshAtoms()
 		defer func() {
-			m.row = clamp(m.row, 0, len(m.value)-1)
-			// Normal mode never rests past the last rune, nor inside a range.
+			// Normal mode never rests past the last rune.
 			if n := len(m.value[m.row]); n > 0 && m.col >= n {
 				m.col = n - 1
 			}
-			m.vim.atoms = m.atomicRanges()
-			if m.row == startRow && m.col == startCol {
-				return
-			}
-			m.snapCursorOutOfAtom(posLess(startRow, startCol, m.row, m.col))
+			m.refreshAtoms()
 		}()
 	}
 	if m.vim.search.prompting {
@@ -246,6 +242,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 		case "~":
 			m.snapshotUndo()
 			r1, c1, r2, c2 := m.vimVisualRange()
+			r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
 			// Toggle case across range.
 			for r := r1; r <= r2; r++ {
 				line := m.value[r]
@@ -285,7 +282,12 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 		m.vim.pendingOp = 0
 		if r, ok := singleRune(msg); ok {
 			m.snapshotUndo()
-			m.vimReplaceCharUnderCursor(r)
+			for i := 0; i < max(m.vim.pendingCount, 1); i++ {
+				if !m.vimReplaceUnit(r) {
+					break
+				}
+			}
+			m.vim.pendingCount = 0
 		}
 		m.vim.mode = ModeNormal
 		return
@@ -465,6 +467,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			return
 		}
 		m.snapshotUndo()
+		r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
 		m.vimApplyCase(r1, c1, r2, c2, op == 'U')
 		return
 	}
@@ -662,6 +665,8 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 		m.vimPaste(s == "p", count)
 	case "r":
 		m.vim.pendingOp = 'r'
+		// Carry the count forward: (count)rx replaces that many units.
+		m.vim.pendingCount = rawCount
 	case "R":
 		if m.vim.mode != ModeNormal {
 			break
@@ -688,7 +693,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 	case "~":
 		m.snapshotUndo()
 		for i := 0; i < count; i++ {
-			m.vimToggleCaseUnderCursor()
+			m.vimToggleCaseUnit()
 		}
 	case "v":
 		m.vim.mode = ModeVisualChar
@@ -782,12 +787,18 @@ func (m *Model) vimMotionWordForward(classFn func(rune) int) {
 		}
 		startClass := classFn(line[m.col])
 		// Step forward through units of the same class, then skip whitespace.
-		// An atomic range is one unit, so the walk never stops inside one.
+		// An atomic range is one unit, so the walk never stops inside one. A
+		// step that makes no progress ends the walk: a range that ends the line
+		// cannot be stepped over, and repeating would spin forever.
 		for m.col < len(line) && m.unitClass(classFn) == startClass && startClass != 0 {
-			m.advanceUnit()
+			if !m.advanceUnit() {
+				return
+			}
 		}
 		for m.col < len(line) && m.unitClass(classFn) == 0 {
-			m.advanceUnit()
+			if !m.advanceUnit() {
+				return
+			}
 		}
 		if m.col < len(line) {
 			return
@@ -1106,7 +1117,9 @@ func (m *Model) vimDeleteToEOL() {
 	}
 }
 
-// vimMotionWordEndForward implements `e`.
+// vimMotionWordEndForward implements `e`. It walks by unit, so an atomic range
+// is reached as a whole. Every step either advances the cursor or returns, so a
+// range that cannot be stepped over ends the walk instead of repeating it.
 func (m *Model) vimMotionWordEndForward(classFn func(rune) int) {
 	for {
 		line := m.value[m.row]
@@ -1122,19 +1135,32 @@ func (m *Model) vimMotionWordEndForward(classFn func(rune) int) {
 			m.SetCursorColumn(0)
 			continue
 		}
-		// Advance once so 'e' from end-of-word goes to next word's end.
-		m.SetCursorColumn(m.col + 1)
+		// At the start of an atomic range, the unit's end is this motion's end.
+		if a, ok := m.atomAtStart(m.row, m.col); ok {
+			m.row, m.col = a.EndLine, a.EndCol
+			return
+		}
+		// Otherwise advance one rune so 'e' from end-of-word goes to the next
+		// word, then leave any range the step landed in.
+		if !m.advanceRune() {
+			return
+		}
+		m.leaveAtomForward()
 		line = m.value[m.row]
 		// Skip whitespace.
 		for m.col < len(line) && classFn(line[m.col]) == 0 {
-			m.SetCursorColumn(m.col + 1)
+			if !m.advanceUnit() {
+				return
+			}
 		}
 		if m.col >= len(line) {
 			continue
 		}
 		startClass := classFn(line[m.col])
-		for m.col < len(line)-1 && classFn(line[m.col+1]) == startClass {
-			m.SetCursorColumn(m.col + 1)
+		for m.col < len(line)-1 && classFn(line[m.col+1]) == startClass && !m.insideAtom(m.row, m.col+1) {
+			if !m.advanceUnit() {
+				return
+			}
 		}
 		return
 	}
@@ -1176,13 +1202,13 @@ func (m *Model) vimMotionRange(s string, count int) (r1, c1, r2, c2 int, linewis
 			m.vimMotionWordEndForward(vimWordClass)
 		}
 		// `e` motion is inclusive — bump end by one so operator consumes the
-		// final char.
-		m.SetCursorColumn(m.col + 1)
+		// final char, but never past the end of the unit it stopped on.
+		m.advanceInclusiveEnd()
 	case "E":
 		for i := 0; i < count; i++ {
 			m.vimMotionWordEndForward(vimWORDClass)
 		}
-		m.SetCursorColumn(m.col + 1)
+		m.advanceInclusiveEnd()
 	case "h":
 		for i := 0; i < count; i++ {
 			m.vimMotionCharLeft()

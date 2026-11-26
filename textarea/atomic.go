@@ -1,6 +1,10 @@
 package textarea
 
-import "sort"
+import (
+	"slices"
+	"sort"
+	"unicode"
+)
 
 // AtomicRange is a half-open, end-exclusive rune range that vim treats as one
 // unit. Motions never rest inside a range, and an operator that touches any
@@ -20,7 +24,23 @@ type AtomicRange struct {
 // nil to clear it and restore plain vim behaviour.
 func (m *Model) SetAtomicRanges(fn func(lines []string) []AtomicRange) {
 	m.atomicProvider = fn
-	m.vim.atoms = m.atomicRanges()
+	m.vim.atomVersion = 0
+	m.refreshAtoms()
+}
+
+// contentVersion is a cheap fingerprint of the value. It is derived from the
+// text rather than bumped by hand, so it cannot go stale: no mutation site has
+// to remember to bump it.
+func (m *Model) contentVersion() uint64 {
+	const offset64, prime64 = 14695981039346656037, 1099511628211
+	h := uint64(offset64)
+	for _, row := range m.value {
+		for _, r := range row {
+			h = (h ^ uint64(r)) * prime64
+		}
+		h = (h ^ '\n') * prime64
+	}
+	return h
 }
 
 // posLess reports whether (al, ac) sorts before (bl, bc).
@@ -59,12 +79,21 @@ func (m *Model) atomicRanges() []AtomicRange {
 	return out
 }
 
-// refreshAtoms re-derives the ranges after the value or cursor moved.
+// refreshAtoms re-derives the ranges when the text has changed since they were
+// last derived. The text cannot change without bumping its version, so a run of
+// cursor-only keys costs one map lookup rather than a full provider call.
 func (m *Model) refreshAtoms() {
 	if m.atomicProvider == nil {
+		m.vim.atoms = nil
+		m.vim.atomVersion = m.contentVersion()
 		return
 	}
-	m.vim.atoms = m.atomicRanges()
+	if v := m.contentVersion(); v == m.vim.atomVersion {
+		return
+	} else {
+		m.vim.atoms = m.atomicRanges()
+		m.vim.atomVersion = v
+	}
 }
 
 // validRange reports whether a addresses existing text and is non-empty.
@@ -115,20 +144,21 @@ func (m *Model) atomStrictlyInside(row, col int) (AtomicRange, bool) {
 	return AtomicRange{}, false
 }
 
-// snapCursorOutOfAtom moves the cursor out of a range's interior. A forward
-// motion continues past the unit; a backward one stops before it.
-func (m *Model) snapCursorOutOfAtom(forward bool) {
+// enforceCursorOutsideAtoms is the single place the "the cursor never rests
+// inside an atomic range" invariant is applied. It snaps to the start of the
+// range that holds the cursor, and does nothing when the cursor is already at a
+// range boundary or outside every range.
+func (m *Model) enforceCursorOutsideAtoms() {
+	if len(m.vim.atoms) == 0 {
+		return
+	}
+	m.row = clamp(m.row, 0, len(m.value)-1)
 	a, ok := m.atomStrictlyInside(m.row, m.col)
 	if !ok {
 		return
 	}
-	if forward {
-		m.row, m.col = a.EndLine, a.EndCol
-		m.SetCursorColumn(min(m.col, len(m.value[m.row])))
-		return
-	}
 	m.row = a.StartLine
-	m.SetCursorColumn(a.StartCol)
+	m.col = a.StartCol
 }
 
 // prevRunePos returns the position of the rune before (row, col).
@@ -233,4 +263,97 @@ func (m *Model) vimTakeUnitForward() (string, bool) {
 	r := line[m.col]
 	m.vimDeleteCharUnderCursor()
 	return string(r), true
+}
+
+// advanceRune moves the cursor one rune right inside the current line. It
+// returns false at the end of the line. Unlike advanceUnit it ignores ranges;
+// callers that need unit semantics follow it with leaveAtomForward.
+func (m *Model) advanceRune() bool {
+	if m.col >= len(m.value[m.row]) {
+		return false
+	}
+	m.col++
+	m.lastCharOffset = 0
+	return true
+}
+
+// leaveAtomForward moves the cursor to the end of the atomic range that holds
+// it, so a rune step never parks the cursor inside a unit.
+func (m *Model) leaveAtomForward() {
+	a, ok := m.atomStrictlyInside(m.row, m.col)
+	if !ok {
+		return
+	}
+	m.row = a.EndLine
+	m.col = a.EndCol
+}
+
+// advanceInclusiveEnd extends an inclusive motion end by one rune, unless the
+// cursor already sits at the exclusive end of an atomic range: an operator must
+// not consume a rune beyond the unit.
+func (m *Model) advanceInclusiveEnd() {
+	for _, a := range m.vim.atoms {
+		if a.EndLine == m.row && a.EndCol == m.col {
+			return
+		}
+	}
+	m.SetCursorColumn(m.col + 1)
+}
+
+// vimReplaceUnit replaces the unit under the cursor with r. On an atomic range
+// the whole range becomes r, so a replace can never leave a partial unit.
+func (m *Model) vimReplaceUnit(r rune) bool {
+	// A counted replace calls this once per unit, so the previous call's edit
+	// must be reflected before this one looks a range up.
+	m.refreshAtoms()
+	if m.col >= len(m.value[m.row]) {
+		return false
+	}
+	a, ok := m.atomAtStart(m.row, m.col)
+	if !ok {
+		m.vimReplaceCharUnderCursor(r)
+		return true
+	}
+	m.replaceRangeWith(a, []rune{r})
+	// Park just past the replacement so a counted replace moves on to the next
+	// unit instead of rewriting the one it just wrote. The assignment is direct:
+	// SetCursorColumn would snap forward into the following range.
+	m.col = a.StartCol + len([]rune{r})
+	return true
+}
+
+// vimToggleCaseUnit flips the case of the unit under the cursor and advances
+// past it. An atomic range is flipped whole.
+func (m *Model) vimToggleCaseUnit() {
+	m.refreshAtoms()
+	a, ok := m.atomAtStart(m.row, m.col)
+	if !ok {
+		m.vimToggleCaseUnderCursor()
+		return
+	}
+	for i := a.StartCol; i < a.EndCol; i++ {
+		m.value[a.StartLine][i] = swapRuneCase(m.value[a.StartLine][i])
+	}
+	m.row, m.col = a.EndLine, a.EndCol
+}
+
+// swapRuneCase flips the case of r and leaves other runes as they are.
+func swapRuneCase(r rune) rune {
+	switch {
+	case unicode.IsUpper(r):
+		return unicode.ToLower(r)
+	case unicode.IsLower(r):
+		return unicode.ToUpper(r)
+	}
+	return r
+}
+
+// replaceRangeWith replaces the given range with text and parks the cursor on
+// it. It is the single place an atomic range is rewritten in place.
+func (m *Model) replaceRangeWith(a AtomicRange, text []rune) {
+	head := append([]rune{}, m.value[a.StartLine][:a.StartCol]...)
+	tail := append([]rune{}, m.value[a.EndLine][a.EndCol:]...)
+	m.value[a.StartLine] = slices.Concat(head, text, tail)
+	m.value = slices.Delete(m.value, a.StartLine+1, a.EndLine+1)
+	m.row, m.col = a.StartLine, a.StartCol
 }

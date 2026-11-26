@@ -1,6 +1,10 @@
 package textarea
 
-import "testing"
+import (
+	"strings"
+	"testing"
+	"time"
+)
 
 // bracketSpans reports each "[[...]]" run on a line as one atomic range. It
 // stands in for a host's own notion of an indivisible unit.
@@ -353,5 +357,200 @@ func TestAtomic_YankLeavesRegisterWithWholeRange(t *testing.T) {
 	}
 	if len(*yanks) != 1 || (*yanks)[0] != "[[P1]]" {
 		t.Fatalf("yank: got %q want [[[P1]]]", *yanks)
+	}
+}
+
+// atomAtEnd and atomAtStart seed a range that touches a line boundary, which is
+// where a unit walk can stop making progress.
+func atomProviderOnLineAtEnd(lines []string) []AtomicRange {
+	r := []rune(lines[0])
+	if len(r) == 0 {
+		return nil
+	}
+	return []AtomicRange{{StartLine: 0, StartCol: 0, EndLine: 0, EndCol: len(r)}}
+}
+
+// TestAtomic_MotionsTerminateWhenRangeMeetsLineBoundary covers the motions that
+// walk by unit. A range at the end of a line must end the walk, not repeat it.
+func TestAtomic_MotionsTerminateWhenRangeMeetsLineBoundary(t *testing.T) {
+	cases := []struct{ name, value, keys string }{
+		{"w with the range ending the line", "[[AB]] tail", "$w"},
+		{"W with the range ending the line", "[[AB]] tail", "$W"},
+		{"dw with the range ending the line", "[[AB]] tail", "$dw"},
+		{"cw with the range ending the line", "[[AB]] tail", "$cw"},
+		{"yw with the range ending the line", "[[AB]] tail", "$yw"},
+		{"2w over adjacent ranges", "[[A]][[B]]", "2w"},
+		{"e at the last range of the line", "x [[AB]]", "$e"},
+		{"b at a range starting the line", "[[AB]] tail", "$b"},
+		{"B at a range starting the line", "[[AB]] tail", "$B"},
+		{"db at a range starting the line", "[[AB]] tail", "$db"},
+		{"cb at a range starting the line", "[[AB]] tail", "$cb"},
+		{"yb at a range starting the line", "[[AB]] tail", "$yb"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			done := make(chan Model, 1)
+			go func() { done <- atomKeysRun(tc.value, tc.keys) }()
+			select {
+			case m := <-done:
+				_ = m.Value()
+			case <-time.After(2 * time.Second):
+				t.Fatal("motion did not terminate: a unit walk is looping")
+			}
+		})
+	}
+}
+
+// atomKeysRun seeds a vim textarea with "[[...]]" ranges and runs keys.
+func atomKeysRun(value, keys string) Model {
+	m := New()
+	m.Focus()
+	m.SetVimEnabled(true)
+	m.SetValue(value)
+	m.row, m.col = 0, 0
+	m.SetAtomicRanges(bracketSpans)
+	for _, r := range keys {
+		m, _ = m.Update(keyPress(r))
+	}
+	return m
+}
+
+// TestAtomic_CursorNeverInsideAfterEscOrHostSet covers the invariant after the
+// paths that do not move the cursor themselves: Esc, and a host that sets the
+// cursor into a range.
+func TestAtomic_CursorNeverInsideAfterEscOrHostSet(t *testing.T) {
+	t.Run("esc after the host places the cursor inside", func(t *testing.T) {
+		m := vimSetup(t)
+		m.SetValue("pre [[P1]] post")
+		m.SetAtomicRanges(bracketSpans)
+		m.row, m.col = 0, 6 // inside the range
+		m, _ = m.Update(keyEsc())
+		assertNotInsideAtom(t, m)
+	})
+	t.Run("host-set cursor inside, then a no-op key", func(t *testing.T) {
+		m := vimSetup(t)
+		m.SetValue("pre [[P1]] post")
+		m.SetAtomicRanges(bracketSpans)
+		m.row, m.col = 0, 6
+		m, _ = m.Update(keyPress('z')) // unbound key
+		assertNotInsideAtom(t, m)
+	})
+	t.Run("insert escape leaves the cursor outside", func(t *testing.T) {
+		m := vimSetup(t)
+		m.SetValue("pre [[P1]] post")
+		m.SetAtomicRanges(bracketSpans)
+		m.row, m.col = 0, 6
+		m, _ = m.Update(keyPress('i'))
+		m, _ = m.Update(keyEsc())
+		assertNotInsideAtom(t, m)
+	})
+}
+
+// TestAtomic_XNeverShredsARange covers the consequence of a cursor inside a
+// range: a counted delete used to remove runes from the middle of the marker.
+func TestAtomic_XNeverShredsARange(t *testing.T) {
+	m := vimSetup(t)
+	m.SetValue("pre [[P1]] post")
+	m.SetAtomicRanges(bracketSpans)
+	m.row, m.col = 0, 6
+	for _, r := range "3x" {
+		m, _ = m.Update(keyPress(r))
+	}
+	if got := m.Value(); strings.Contains(got, "P1]] post") || strings.Contains(got, "pre [[P1]") {
+		t.Fatalf("a counted delete shredded the range: %q", got)
+	}
+	// The cursor snapped to the range start, so 3x is the range, then a space,
+	// then "p". No rune from inside the range may survive or change.
+	if got := m.Value(); got != "pre ost" {
+		t.Fatalf("value: got %q want %q", got, "pre ost")
+	}
+}
+
+// assertNotInsideAtom fails when the cursor is strictly inside a range.
+func assertNotInsideAtom(t *testing.T, m Model) {
+	t.Helper()
+	for _, a := range bracketSpans(strings.Split(m.Value(), "\n")) {
+		if m.Line() == a.StartLine && m.Column() > a.StartCol && m.Column() < a.EndCol {
+			t.Fatalf("cursor rested inside a range at col %d (range %d..%d)", m.Column(), a.StartCol, a.EndCol)
+		}
+	}
+}
+
+// TestAtomic_RewritingOperatorsReplaceWholeRanges covers the operators that
+// rewrite text rather than delete it: a replace, a case flip and a case change
+// over a motion must all touch a range whole, never a rune of its interior.
+func TestAtomic_RewritingOperatorsReplaceWholeRanges(t *testing.T) {
+	cases := []struct {
+		name, value, keys, want string
+	}{
+		{"r at the range start replaces the whole range", "pre [[P1]] post", "rz", "pre z post"},
+		{"r with a count replaces entire ranges", "[[A]][[B]]", "2rz", "zz"},
+		{"~ at the range start flips the whole range", "pre [[ab]] post", "~", "pre [[AB]] post"},
+		{"gu over a range lowercases it whole", "pre [[AB]] post", "guw", "pre [[ab]] post"},
+		{"gU over a range uppercases it whole", "pre [[ab]] post", "gUw", "pre [[AB]] post"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := vimSetup(t)
+			m.SetValue(tc.value)
+			m.row, m.col = 0, len("pre ")
+			m.SetAtomicRanges(bracketSpans)
+			for _, r := range tc.keys {
+				m, _ = m.Update(keyPress(r))
+			}
+			if got := m.Value(); got != tc.want {
+				t.Fatalf("value: got %q want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAtomic_CountedOperatorCoversWholeRanges covers a count that spans more
+// than one range: each unit is taken whole, so no interior rune survives.
+func TestAtomic_CountedOperatorCoversWholeRanges(t *testing.T) {
+	cases := []struct {
+		name, value, keys, want string
+	}{
+		{"9dw takes every word to the end of the line", "[[A]] b c", "9dw", ""},
+		{"2dw takes the range then the next word", "[[A]] bb c", "2dw", "c"},
+		{"9dw over adjacent ranges", "[[A]][[B]] c", "9dw", ""},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m := vimSetup(t)
+			m.SetValue(tc.value)
+			m.row, m.col = 0, 0
+			m.SetAtomicRanges(bracketSpans)
+			for _, r := range tc.keys {
+				m, _ = m.Update(keyPress(r))
+			}
+			if got := m.Value(); got != tc.want {
+				t.Fatalf("value: got %q want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestAtomic_ProviderCalledOnlyWhenTextChanges covers the cache: cursor-only
+// keys must not re-run the provider, and an edit must.
+func TestAtomic_ProviderCalledOnlyWhenTextChanges(t *testing.T) {
+	m := vimSetup(t)
+	m.SetValue("[[P1]] tail")
+	calls := 0
+	m.SetAtomicRanges(func(lines []string) []AtomicRange {
+		calls++
+		return bracketSpans(lines)
+	})
+	start := calls
+	for _, r := range "hlll" {
+		m, _ = m.Update(keyPress(r))
+	}
+	if calls != start {
+		t.Fatalf("cursor-only keys re-ran the provider %d times", calls-start)
+	}
+	before := calls
+	m, _ = m.Update(keyPress('x'))
+	if calls == before {
+		t.Fatal("an edit must re-run the provider")
 	}
 }
