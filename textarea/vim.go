@@ -242,30 +242,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 		case "~":
 			m.snapshotUndo()
 			r1, c1, r2, c2 := m.vimVisualRange()
-			r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
-			// Toggle case across range.
-			for r := r1; r <= r2; r++ {
-				line := m.value[r]
-				start := 0
-				end := len(line)
-				if r == r1 {
-					start = c1
-				}
-				if r == r2 {
-					end = c2
-				}
-				if end > len(line) {
-					end = len(line)
-				}
-				for i := start; i < end; i++ {
-					switch {
-					case unicode.IsUpper(line[i]):
-						line[i] = unicode.ToLower(line[i])
-					case unicode.IsLower(line[i]):
-						line[i] = unicode.ToUpper(line[i])
-					}
-				}
-			}
+			m.caseRange(r1, c1, r2, c2, swapRuneCase)
 			m.vim.mode = ModeNormal
 			return
 		case "o":
@@ -467,7 +444,6 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			return
 		}
 		m.snapshotUndo()
-		r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
 		m.vimApplyCase(r1, c1, r2, c2, op == 'U')
 		return
 	}
@@ -1547,29 +1523,13 @@ func (m *Model) vimVisualRange() (r1, c1, r2, c2 int) {
 	return
 }
 
-// vimApplyCase transforms case across a range.
+// vimApplyCase transforms case across a range, skipping atomic ranges.
 func (m *Model) vimApplyCase(r1, c1, r2, c2 int, upper bool) {
 	transform := unicode.ToLower
 	if upper {
 		transform = unicode.ToUpper
 	}
-	for r := r1; r <= r2; r++ {
-		line := m.value[r]
-		start := 0
-		end := len(line)
-		if r == r1 {
-			start = c1
-		}
-		if r == r2 {
-			end = c2
-		}
-		if end > len(line) {
-			end = len(line)
-		}
-		for i := start; i < end; i++ {
-			line[i] = transform(line[i])
-		}
-	}
+	m.caseRange(r1, c1, r2, c2, transform)
 }
 
 // vimVisualRangeForRender returns the inclusive selection range for rendering.

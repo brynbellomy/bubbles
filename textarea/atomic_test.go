@@ -476,32 +476,54 @@ func assertNotInsideAtom(t *testing.T, m Model) {
 	}
 }
 
-// TestAtomic_RewritingOperatorsReplaceWholeRanges covers the operators that
-// rewrite text rather than delete it: a replace, a case flip and a case change
-// over a motion must all touch a range whole, never a rune of its interior.
-func TestAtomic_RewritingOperatorsReplaceWholeRanges(t *testing.T) {
+// TestAtomic_CaseOperatorsNeverTouchAtomRunes covers the rule that an operator
+// which changes text changes the text around an atom, never its runes. The atom
+// must come out byte-identical or the host loses the paste it stands for.
+func TestAtomic_CaseOperatorsNeverTouchAtomRunes(t *testing.T) {
+	const atom = "[[P1]]"
 	cases := []struct {
-		name, value, keys, want string
+		name, keys string
 	}{
-		{"r at the range start replaces the whole range", "pre [[P1]] post", "rz", "pre z post"},
-		{"r with a count replaces entire ranges", "[[A]][[B]]", "2rz", "zz"},
-		{"~ at the range start flips the whole range", "pre [[ab]] post", "~", "pre [[AB]] post"},
-		{"gu over a range lowercases it whole", "pre [[AB]] post", "guw", "pre [[ab]] post"},
-		{"gU over a range uppercases it whole", "pre [[ab]] post", "gUw", "pre [[AB]] post"},
+		{"gUw", "gUw"},
+		{"guw", "guw"},
+		{"gUU", "gUU"},
+		{"g~~", "g~~"},
+		{"~ with a count", "3~"},
+		{"r over the atom", "rZ"},
+		{"v~ over the atom", "vll~"},
+		{"V~ over the atom line", "V~"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			m := vimSetup(t)
-			m.SetValue(tc.value)
-			m.row, m.col = 0, len("pre ")
+			m.SetValue(atom + " cd")
+			m.row, m.col = 0, 0
 			m.SetAtomicRanges(bracketSpans)
 			for _, r := range tc.keys {
 				m, _ = m.Update(keyPress(r))
 			}
-			if got := m.Value(); got != tc.want {
-				t.Fatalf("value: got %q want %q", got, tc.want)
+			if !strings.Contains(m.Value(), atom) {
+				t.Fatalf("the atom was rewritten: %q", m.Value())
+			}
+			if got := bracketSpans(strings.Split(m.Value(), "\n")); len(got) != 1 {
+				t.Fatalf("the atom stopped being a range: %q", m.Value())
 			}
 		})
+	}
+}
+
+// TestAtomic_CaseOperatorActsOnTextBesideAtom covers the other half of the
+// rule: text that is not the atom is still transformed.
+func TestAtomic_CaseOperatorActsOnTextBesideAtom(t *testing.T) {
+	m := vimSetup(t)
+	m.SetValue("cd " + "[[P1]]")
+	m.row, m.col = 0, 0
+	m.SetAtomicRanges(bracketSpans)
+	for _, r := range "gUw" {
+		m, _ = m.Update(keyPress(r))
+	}
+	if got := m.Value(); got != "CD [[P1]]" {
+		t.Fatalf("value: got %q want %q", got, "CD [[P1]]")
 	}
 }
 
@@ -598,3 +620,50 @@ func TestAtomic_HFromRangeEndTakesWholeRange(t *testing.T) {
 		t.Fatalf("yank: got %q want [[[P1]]]", *yanks)
 	}
 }
+
+// TestAtomic_ReinstallSameProviderKeepsCache covers a host that hands back the
+// same provider on every key press. Re-installing the same function must not
+// throw the cache away, or the provider runs on every key regardless of whether
+// the text changed.
+func TestAtomic_ReinstallSameProviderKeepsCache(t *testing.T) {
+	host := &countingProvider{}
+	m := vimSetup(t)
+	m.SetValue("[[P1]] tail")
+	m.SetAtomicRanges(host.ranges)
+	base := host.calls
+
+	for _, r := range "hll" {
+		m.SetAtomicRanges(host.ranges)
+		m, _ = m.Update(keyPress(r))
+	}
+	if host.calls != base {
+		t.Fatalf("re-installing the same provider re-ran it %d times", host.calls-base)
+	}
+}
+
+// TestAtomic_RefreshDropsCachedRanges covers the documented escape hatch: a
+// provider whose answer changes for the same text is re-read only after an
+// explicit refresh.
+func TestAtomic_RefreshDropsCachedRanges(t *testing.T) {
+	m := vimSetup(t)
+	m.SetValue("[[P1]] tail")
+	m.SetAtomicRanges(bracketSpans)
+	m.SetAtomicRanges(func([]string) []AtomicRange { return nil })
+	m.RefreshAtomicRanges()
+	// With the ranges dropped the marker is ordinary text, so `x` removes one
+	// rune instead of the whole unit.
+	m.row, m.col = 0, 0
+	m, _ = m.Update(keyPress('x'))
+	if got := m.Value(); got != "[P1]] tail" {
+		t.Fatalf("value: got %q want %q", got, "[P1]] tail")
+	}
+}
+
+// countingProvider counts how many times its ranges function ran.
+func (c *countingProvider) ranges(lines []string) []AtomicRange {
+	c.calls++
+	return bracketSpans(lines)
+}
+
+// countingProvider is a provider that records how often it is consulted.
+type countingProvider struct{ calls int }

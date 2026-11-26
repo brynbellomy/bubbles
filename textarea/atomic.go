@@ -19,11 +19,24 @@ type AtomicRange struct {
 }
 
 // SetAtomicRanges registers a provider for the atomic ranges of the value. The
-// provider receives the current lines and returns the ranges of that text, so
-// a range always describes live content. It runs once per vim key press. Pass
-// nil to clear it and restore plain vim behaviour.
+// provider receives the current lines and returns the ranges of that text, so a
+// range always describes live content. It runs when the text changes, not on
+// every key. Pass nil to clear it and restore plain vim behaviour.
+//
+// The ranges are cached by the text they describe, so installing a provider
+// again does not make it run: a host that hands the provider back on every key
+// press pays nothing. A provider whose answer changes for the same text must be
+// installed together with a call to RefreshAtomicRanges.
 func (m *Model) SetAtomicRanges(fn func(lines []string) []AtomicRange) {
 	m.atomicProvider = fn
+	m.refreshAtoms()
+}
+
+// RefreshAtomicRanges discards the cached ranges and asks the provider again.
+// A host calls it when its provider would report different ranges for the same
+// text, which SetAtomicRanges cannot detect on its own.
+func (m *Model) RefreshAtomicRanges() {
+	m.vim.atoms = nil
 	m.vim.atomVersion = 0
 	m.refreshAtoms()
 }
@@ -149,6 +162,13 @@ func (m *Model) atomStrictlyInside(row, col int) (AtomicRange, bool) {
 // range that holds the cursor, and does nothing when the cursor is already at a
 // range boundary or outside every range.
 func (m *Model) enforceCursorOutsideAtoms() {
+	if m.atomicProvider == nil {
+		return
+	}
+	// The ranges are computed here when they are first needed, so a host that
+	// sets the cursor before any key press still snaps. Without this the cache
+	// is empty at that point and the marker is unprotected.
+	m.refreshAtoms()
 	if len(m.vim.atoms) == 0 {
 		return
 	}
@@ -300,8 +320,10 @@ func (m *Model) advanceInclusiveEnd() {
 	m.SetCursorColumn(m.col + 1)
 }
 
-// vimReplaceUnit replaces the unit under the cursor with r. On an atomic range
-// the whole range becomes r, so a replace can never leave a partial unit.
+// vimReplaceUnit replaces the unit under the cursor with r. A replace on an
+// atomic range does nothing: replacing the range would destroy the text it
+// stands for, so the range is left whole and the replace is dropped rather than
+// substituted for one rune of it.
 func (m *Model) vimReplaceUnit(r rune) bool {
 	// A counted replace calls this once per unit, so the previous call's edit
 	// must be reflected before this one looks a range up.
@@ -309,32 +331,50 @@ func (m *Model) vimReplaceUnit(r rune) bool {
 	if m.col >= len(m.value[m.row]) {
 		return false
 	}
-	a, ok := m.atomAtStart(m.row, m.col)
-	if !ok {
-		m.vimReplaceCharUnderCursor(r)
+	if _, ok := m.atomAtStart(m.row, m.col); ok {
 		return true
 	}
-	m.replaceRangeWith(a, []rune{r})
-	// Park just past the replacement so a counted replace moves on to the next
-	// unit instead of rewriting the one it just wrote. The assignment is direct:
-	// SetCursorColumn would snap forward into the following range.
-	m.col = a.StartCol + len([]rune{r})
+	m.vimReplaceCharUnderCursor(r)
 	return true
 }
 
 // vimToggleCaseUnit flips the case of the unit under the cursor and advances
-// past it. An atomic range is flipped whole.
+// past it. An atomic range is skipped: flipping its runes would change the text
+// it stands for.
 func (m *Model) vimToggleCaseUnit() {
 	m.refreshAtoms()
-	a, ok := m.atomAtStart(m.row, m.col)
-	if !ok {
-		m.vimToggleCaseUnderCursor()
+	if a, ok := m.atomAtStart(m.row, m.col); ok {
+		m.row, m.col = a.EndLine, a.EndCol
 		return
 	}
-	for i := a.StartCol; i < a.EndCol; i++ {
-		m.value[a.StartLine][i] = swapRuneCase(m.value[a.StartLine][i])
+	m.vimToggleCaseUnderCursor()
+}
+
+// caseRange applies transform to the runes of a range, skipping every rune that
+// belongs to an atomic range. A case operator changes the text around an atom
+// and leaves the atom itself alone, so the marker text stays as the host wrote
+// it.
+func (m *Model) caseRange(r1, c1, r2, c2 int, transform func(rune) rune) {
+	for r := r1; r <= r2; r++ {
+		if r >= len(m.value) {
+			return
+		}
+		line := m.value[r]
+		start := 0
+		end := len(line)
+		if r == r1 {
+			start = c1
+		}
+		if r == r2 {
+			end = c2
+		}
+		for i := start; i < end && i < len(line); i++ {
+			if m.insideAtom(r, i) {
+				continue
+			}
+			line[i] = transform(line[i])
+		}
 	}
-	m.row, m.col = a.EndLine, a.EndCol
 }
 
 // swapRuneCase flips the case of r and leaves other runes as they are.
