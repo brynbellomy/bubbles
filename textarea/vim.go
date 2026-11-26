@@ -715,7 +715,8 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 }
 
 // vimMotionCharLeft is vim's h — char left without wrapping to previous line.
-// An atomic range counts as one character.
+// An atomic range counts as one character, so stepping left from a range's end
+// clear of it, or from the rune just after it, lands on the range's start.
 func (m *Model) vimMotionCharLeft() {
 	if m.col > 0 {
 		m.stepLeftUnit()

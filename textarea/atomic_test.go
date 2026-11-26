@@ -580,3 +580,21 @@ func TestAtomic_DollarCoversRangeEndingTheLine(t *testing.T) {
 		})
 	}
 }
+
+// TestAtomic_HFromRangeEndTakesWholeRange covers `dh` at a range's exclusive
+// end: the marker text contains word-run chars, so a bare rune step back would
+// remove one rune of the unit. Stepping left must take the whole range.
+func TestAtomic_HFromRangeEndTakesWholeRange(t *testing.T) {
+	h, yanks := newAtomHarness(t, "pre [[P1]] post", 0, 10)
+	m := h
+	m.row, m.col = 0, 10 // exclusive end of the range
+	for _, r := range "dh" {
+		m, _ = m.Update(keyPress(r))
+	}
+	if got := m.Value(); got != "pre  post" {
+		t.Fatalf("value: got %q want %q", got, "pre  post")
+	}
+	if len(*yanks) != 1 || (*yanks)[0] != "[[P1]]" {
+		t.Fatalf("yank: got %q want [[[P1]]]", *yanks)
+	}
+}
