@@ -1222,9 +1222,11 @@ func (m *Model) vimMotionRange(s string, count int) (r1, c1, r2, c2 int, linewis
 	case "^":
 		m.vimMotionFirstNonBlank()
 	case "$":
-		m.vimMotionLineEnd()
-		// `$` is inclusive — bump.
-		m.SetCursorColumn(m.col + 1)
+		// `$` is inclusive through the end of the line. The range end is set
+		// directly rather than from the cursor, because the cursor snaps to the
+		// start of an atomic range that ends the line while the operator must
+		// still cover that range whole. The saved cursor is restored below.
+		m.col = len(m.value[m.row])
 	case "j", "enter":
 		// <CR> in operator-pending mode is an alias for `j` (linewise down).
 		// Real vim treats `d<CR>`/`c<CR>`/`y<CR>` as line-down operations,

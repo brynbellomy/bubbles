@@ -554,3 +554,29 @@ func TestAtomic_ProviderCalledOnlyWhenTextChanges(t *testing.T) {
 		t.Fatal("an edit must re-run the provider")
 	}
 }
+
+// TestAtomic_DollarCoversRangeEndingTheLine covers `d$` and `y$` where a range
+// ends the line: `$` snaps the cursor to the range start, so the operator must
+// still reach the end of the line and take the range whole.
+func TestAtomic_DollarCoversRangeEndingTheLine(t *testing.T) {
+	cases := []struct {
+		name, keys, want, yank string
+	}{
+		{"d$ with the range ending the line", "d$", "pre ", "[[P1]]"},
+		{"y$ with the range ending the line", "y$", "pre [[P1]]", "[[P1]]"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			m, yanks := newAtomHarness(t, "pre [[P1]]", 0, len("pre "))
+			for _, r := range tc.keys {
+				m, _ = m.Update(keyPress(r))
+			}
+			if got := m.Value(); got != tc.want {
+				t.Fatalf("value: got %q want %q", got, tc.want)
+			}
+			if len(*yanks) != 1 || (*yanks)[0] != tc.yank {
+				t.Fatalf("yank: got %q want [%q]", *yanks, tc.yank)
+			}
+		})
+	}
+}
