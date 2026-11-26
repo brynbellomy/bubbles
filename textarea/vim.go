@@ -61,6 +61,9 @@ type vimState struct {
 	replace          vimReplaceSession
 	// onYank, when set, receives every write to the unnamed register.
 	onYank func(text string, linewise bool)
+	// atoms caches the atomic ranges reported by the host for the current
+	// value. refreshAtoms rebuilds it before each vim key press.
+	atoms []AtomicRange
 }
 
 // vimEscBinding matches Esc and Ctrl-[ in both Insert and non-Insert modes.
@@ -162,6 +165,22 @@ const vimMaxCount = 9999
 // vimUpdate handles a key press in a non-Insert vim mode.
 func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 	defer m.applyVimCursorShape()
+	if m.atomicProvider != nil {
+		m.vim.atoms = m.atomicRanges()
+		startRow, startCol := m.row, m.col
+		defer func() {
+			m.row = clamp(m.row, 0, len(m.value)-1)
+			// Normal mode never rests past the last rune, nor inside a range.
+			if n := len(m.value[m.row]); n > 0 && m.col >= n {
+				m.col = n - 1
+			}
+			m.vim.atoms = m.atomicRanges()
+			if m.row == startRow && m.col == startCol {
+				return
+			}
+			m.snapCursorOutOfAtom(posLess(startRow, startCol, m.row, m.col))
+		}()
+	}
 	if m.vim.search.prompting {
 		m.vimSearchPromptUpdate(msg)
 		return
@@ -203,6 +222,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 				}
 			} else {
 				r1, c1, r2, c2 := m.vimVisualRange()
+				r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
 				m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
 				m.vimDeleteRange(r1, c1, r2, c2)
 			}
@@ -216,6 +236,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			if m.vim.mode == ModeVisualLine {
 				m.vimSetRegister(m.vimRowsText(m.vimVisualRows()), true)
 			} else {
+				r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
 				m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
 			}
 			m.row = r1
@@ -321,6 +342,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 			m.vimShiftLines(r1, vimExclusiveEndRow(r1, r2, c2), op == '<', 1)
 			return
 		}
+		r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
 		m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
 		if op != 'y' {
 			m.vimDeleteRange(r1, c1, r2, c2)
@@ -416,6 +438,7 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 				m.vimDeleteRows(r1, r2)
 			}
 		} else {
+			r1, c1, r2, c2 = m.expandRangeToAtoms(r1, c1, r2, c2)
 			m.vimSetRegister(m.vimRangeText(r1, c1, r2, c2), false)
 			if op != 'y' {
 				m.vimDeleteRange(r1, c1, r2, c2)
@@ -587,28 +610,30 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 		m.snapshotUndo()
 		var xBuf strings.Builder
 		for i := 0; i < count; i++ {
-			if m.col >= len(m.value[m.row]) {
+			text, ok := m.vimTakeUnitForward()
+			if !ok {
 				break
 			}
-			xBuf.WriteRune(m.value[m.row][m.col])
-			m.vimDeleteCharUnderCursor()
+			xBuf.WriteString(text)
 		}
 		m.vimSetRegister(xBuf.String(), false)
 	case "X":
 		m.snapshotUndo()
-		var xBuf strings.Builder
+		var deleted []string
 		for i := 0; i < count; i++ {
 			if m.col == 0 {
 				break
 			}
-			m.SetCursorColumn(m.col - 1)
-			xBuf.WriteRune(m.value[m.row][m.col])
-			m.vimDeleteCharUnderCursor()
+			m.stepLeftUnit()
+			text, ok := m.vimTakeUnitForward()
+			if !ok {
+				break
+			}
+			deleted = append(deleted, text)
 		}
-		// X collects chars in reverse order of deletion.
-		runes := []rune(xBuf.String())
-		slices.Reverse(runes)
-		m.vimSetRegister(string(runes), false)
+		// X deletes leftwards but yanks in buffer order.
+		slices.Reverse(deleted)
+		m.vimSetRegister(strings.Join(deleted, ""), false)
 	case "d":
 		m.vim.pendingOp = 'd'
 		// Carry any pre-operator count forward so the motion can use it
@@ -685,16 +710,29 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 }
 
 // vimMotionCharLeft is vim's h — char left without wrapping to previous line.
+// An atomic range counts as one character.
 func (m *Model) vimMotionCharLeft() {
 	if m.col > 0 {
-		m.SetCursorColumn(m.col - 1)
+		m.stepLeftUnit()
 	}
 }
 
 // vimMotionCharRight is vim's l — char right, stopping at the last character
-// of the line (Normal mode does not place cursor past the last char).
+// of the line (Normal mode does not place cursor past the last char). An atomic
+// range counts as one character.
 func (m *Model) vimMotionCharRight() {
-	if n := len(m.value[m.row]); n > 0 && m.col < n-1 {
+	n := len(m.value[m.row])
+	if n == 0 {
+		return
+	}
+	if a, ok := m.atomAtStart(m.row, m.col); ok {
+		if a.EndCol < n {
+			m.row = a.EndLine
+			m.SetCursorColumn(a.EndCol)
+		}
+		return
+	}
+	if m.col < n-1 {
 		m.SetCursorColumn(m.col + 1)
 	}
 }
@@ -743,12 +781,13 @@ func (m *Model) vimMotionWordForward(classFn func(rune) int) {
 			continue
 		}
 		startClass := classFn(line[m.col])
-		// Step forward through chars of the same class, then skip whitespace.
-		for m.col < len(line) && classFn(line[m.col]) == startClass && startClass != 0 {
-			m.SetCursorColumn(m.col + 1)
+		// Step forward through units of the same class, then skip whitespace.
+		// An atomic range is one unit, so the walk never stops inside one.
+		for m.col < len(line) && m.unitClass(classFn) == startClass && startClass != 0 {
+			m.advanceUnit()
 		}
-		for m.col < len(line) && classFn(line[m.col]) == 0 {
-			m.SetCursorColumn(m.col + 1)
+		for m.col < len(line) && m.unitClass(classFn) == 0 {
+			m.advanceUnit()
 		}
 		if m.col < len(line) {
 			return
@@ -769,18 +808,19 @@ func (m *Model) vimMotionWordBackward(classFn func(rune) int) {
 			continue
 		}
 		line := m.value[m.row]
-		// Step back to the previous non-whitespace.
-		m.SetCursorColumn(m.col - 1)
+		// Step back to the previous non-whitespace. An atomic range is one
+		// unit, so the walk lands on its first rune, never inside it.
+		m.stepLeftUnit()
 		for m.col > 0 && classFn(line[m.col]) == 0 {
-			m.SetCursorColumn(m.col - 1)
+			m.stepLeftUnit()
 		}
 		if classFn(line[m.col]) == 0 {
 			// Whole line was whitespace; loop again to previous line.
 			continue
 		}
 		startClass := classFn(line[m.col])
-		for m.col > 0 && classFn(line[m.col-1]) == startClass {
-			m.SetCursorColumn(m.col - 1)
+		for m.col > 0 && classFn(line[m.col-1]) == startClass && !m.insideAtom(m.row, m.col-1) {
+			m.stepLeftUnit()
 		}
 		return
 	}
@@ -812,9 +852,14 @@ func (m *Model) vimOpenLineAbove() {
 	m.row--
 }
 
-// vimDeleteCharUnderCursor removes value[row][col] (no-op on empty line).
+// vimDeleteCharUnderCursor removes value[row][col] (no-op on empty line). An
+// atomic range counts as one character, so the whole range goes.
 func (m *Model) vimDeleteCharUnderCursor() {
 	if len(m.value[m.row]) == 0 || m.col >= len(m.value[m.row]) {
+		return
+	}
+	if a, ok := m.atomAtStart(m.row, m.col); ok {
+		m.vimDeleteRange(a.StartLine, a.StartCol, a.EndLine, a.EndCol)
 		return
 	}
 	m.value[m.row] = append(m.value[m.row][:m.col], m.value[m.row][m.col+1:]...)
@@ -823,13 +868,20 @@ func (m *Model) vimDeleteCharUnderCursor() {
 	}
 }
 
-// vimMotionLineEnd is `$` — cursor on last char of line, not past.
+// vimMotionLineEnd is `$` — cursor on last char of line, not past. An atomic
+// range ending the line counts as that last char, so the cursor lands on its
+// first rune.
 func (m *Model) vimMotionLineEnd() {
-	if n := len(m.value[m.row]); n > 0 {
-		m.SetCursorColumn(n - 1)
-	} else {
+	n := len(m.value[m.row])
+	if n == 0 {
 		m.SetCursorColumn(0)
+		return
 	}
+	col := n - 1
+	if a, ok := m.atomHoldingRune(m.row, col); ok {
+		col = a.StartCol
+	}
+	m.SetCursorColumn(col)
 }
 
 // vimMotionFirstLine is `gg`.
@@ -968,9 +1020,10 @@ func (m *Model) vimYankCurrentLine() {
 	m.vimSetRegister(string(m.value[m.row]), true)
 }
 
-// vimYankToEOL yanks value[row][col:] charwise.
+// vimYankToEOL yanks value[row][col:] charwise, widened to whole atomic ranges.
 func (m *Model) vimYankToEOL() {
-	m.vimSetRegister(string(m.value[m.row][m.col:]), false)
+	_, c1, r2, c2 := m.expandRangeToAtoms(m.row, m.col, m.row, len(m.value[m.row]))
+	m.vimSetRegister(m.vimRangeText(m.row, c1, r2, c2), false)
 }
 
 // vimPaste puts the register count times after (p) or before (P) the cursor.
@@ -1044,9 +1097,10 @@ func (m *Model) vimChangeRows(r1, r2 int) {
 	m.SetCursorColumn(0)
 }
 
-// vimDeleteToEOL removes value[row][col:].
+// vimDeleteToEOL removes value[row][col:], widened to whole atomic ranges.
 func (m *Model) vimDeleteToEOL() {
-	m.value[m.row] = m.value[m.row][:m.col]
+	r1, c1, r2, c2 := m.expandRangeToAtoms(m.row, m.col, m.row, len(m.value[m.row]))
+	m.vimDeleteRange(r1, c1, r2, c2)
 	if m.col > 0 {
 		m.SetCursorColumn(m.col - 1)
 	}

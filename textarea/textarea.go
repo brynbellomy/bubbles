@@ -371,6 +371,10 @@ type Model struct {
 	vimEnabled bool
 	vim        vimState
 	undo       undoStack
+
+	// atomicProvider, when set, reports the ranges of the value that vim must
+	// treat as indivisible units. See SetAtomicRanges.
+	atomicProvider func(lines []string) []AtomicRange
 }
 
 // New creates a new model with default settings.
