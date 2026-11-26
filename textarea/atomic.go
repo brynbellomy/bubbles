@@ -25,19 +25,10 @@ type AtomicRange struct {
 //
 // The ranges are cached by the text they describe, so installing a provider
 // again does not make it run: a host that hands the provider back on every key
-// press pays nothing. A provider whose answer changes for the same text must be
-// installed together with a call to RefreshAtomicRanges.
+// press pays nothing. A provider's answer depends only on the text it is given,
+// so a cached answer stays correct for as long as that text does.
 func (m *Model) SetAtomicRanges(fn func(lines []string) []AtomicRange) {
 	m.atomicProvider = fn
-	m.refreshAtoms()
-}
-
-// RefreshAtomicRanges discards the cached ranges and asks the provider again.
-// A host calls it when its provider would report different ranges for the same
-// text, which SetAtomicRanges cannot detect on its own.
-func (m *Model) RefreshAtomicRanges() {
-	m.vim.atoms = nil
-	m.vim.atomVersion = 0
 	m.refreshAtoms()
 }
 

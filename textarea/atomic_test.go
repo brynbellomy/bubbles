@@ -641,24 +641,6 @@ func TestAtomic_ReinstallSameProviderKeepsCache(t *testing.T) {
 	}
 }
 
-// TestAtomic_RefreshDropsCachedRanges covers the documented escape hatch: a
-// provider whose answer changes for the same text is re-read only after an
-// explicit refresh.
-func TestAtomic_RefreshDropsCachedRanges(t *testing.T) {
-	m := vimSetup(t)
-	m.SetValue("[[P1]] tail")
-	m.SetAtomicRanges(bracketSpans)
-	m.SetAtomicRanges(func([]string) []AtomicRange { return nil })
-	m.RefreshAtomicRanges()
-	// With the ranges dropped the marker is ordinary text, so `x` removes one
-	// rune instead of the whole unit.
-	m.row, m.col = 0, 0
-	m, _ = m.Update(keyPress('x'))
-	if got := m.Value(); got != "[P1]] tail" {
-		t.Fatalf("value: got %q want %q", got, "[P1]] tail")
-	}
-}
-
 // countingProvider counts how many times its ranges function ran.
 func (c *countingProvider) ranges(lines []string) []AtomicRange {
 	c.calls++
