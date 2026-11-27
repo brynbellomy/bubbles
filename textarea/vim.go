@@ -9,6 +9,7 @@
 package textarea
 
 import (
+	"fmt"
 	"regexp"
 	"slices"
 	"strings"
@@ -37,6 +38,18 @@ const (
 	// overwrite the line.
 	ModeReplace
 )
+
+// restsOnRune reports whether the cursor in this mode sits on a rune rather
+// than between runes, so it can never rest past the last rune of a line.
+func (v VimMode) restsOnRune() bool {
+	switch v {
+	case ModeNormal, ModeVisualChar, ModeVisualLine:
+		return true
+	case ModeInsert, ModeReplace:
+		return false
+	}
+	panic(fmt.Sprintf("invariant: unknown VimMode %d", v))
+}
 
 // vimFind records the last f/F/t/T target for ; and ,.
 type vimFind struct {
@@ -170,8 +183,11 @@ func (m *Model) vimUpdate(msg tea.KeyPressMsg) {
 	if m.atomicProvider != nil {
 		m.refreshAtoms()
 		defer func() {
-			// Normal mode never rests past the last rune.
-			if n := len(m.value[m.row]); n > 0 && m.col >= n {
+			// Normal and Visual modes never rest past the last rune. Insert
+			// and Replace write at the cursor, so a key that leaves the
+			// textarea in either of them (A, a, R, typing in Replace) may
+			// park the cursor at the end of the line.
+			if n := len(m.value[m.row]); n > 0 && m.col >= n && m.vim.mode.restsOnRune() {
 				m.col = n - 1
 			}
 			m.refreshAtoms()

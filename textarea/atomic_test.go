@@ -649,3 +649,39 @@ func (c *countingProvider) ranges(lines []string) []AtomicRange {
 
 // countingProvider is a provider that records how often it is consulted.
 type countingProvider struct{ calls int }
+
+// TestAtomic_EndOfLineInsertWithProvider covers the keys that leave the cursor
+// past the last rune in Insert or Replace mode. A provider being installed must
+// not pull that cursor back onto the last rune, which is a Normal-mode rule.
+func TestAtomic_EndOfLineInsertWithProvider(t *testing.T) {
+	tests := []struct {
+		name     string
+		value    string
+		keys     string
+		wantRow  int
+		wantCol  int
+		wantMode VimMode
+		wantVal  string
+	}{
+		{"A on the first line", "hello\nworld", "A", 0, 5, ModeInsert, "hello\nworld"},
+		{"A on a later line", "hello\nworld", "jA", 1, 5, ModeInsert, "hello\nworld"},
+		{"A on a single line", "hello", "A", 0, 5, ModeInsert, "hello"},
+		{"A on a line ending in a range", "hello\nfoo [[P1]]", "jA", 1, 10, ModeInsert, "hello\nfoo [[P1]]"},
+		{"a on the last rune", "ab\ncd", "j$a", 1, 2, ModeInsert, "ab\ncd"},
+		{"R past the end of the line", "ab\ncd", "Rxyz", 0, 3, ModeReplace, "xyz\ncd"},
+		{"$ stays on the last rune", "hello\nworld", "j$", 1, 4, ModeNormal, "hello\nworld"},
+		{"$ past a trailing range rests on its start", "hello\nfoo [[P1]]", "j$", 1, 4, ModeNormal, "hello\nfoo [[P1]]"},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			m := atomKeysRun(tt.value, tt.keys)
+			if m.row != tt.wantRow || m.col != tt.wantCol || m.VimMode() != tt.wantMode {
+				t.Fatalf("got row=%d col=%d mode=%v, want row=%d col=%d mode=%v",
+					m.row, m.col, m.VimMode(), tt.wantRow, tt.wantCol, tt.wantMode)
+			}
+			if got := m.Value(); got != tt.wantVal {
+				t.Fatalf("value = %q, want %q", got, tt.wantVal)
+			}
+		})
+	}
+}
